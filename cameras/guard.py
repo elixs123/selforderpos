@@ -118,6 +118,14 @@ def reference_min_score() -> float:
         return 0.75
 
 
+def first_reference_min() -> float:
+    """Prag za prve slike novog artikla (CAM_FIRST_REFERENCE_MIN, zadano 60)."""
+    try:
+        return float(os.environ.get("CAM_FIRST_REFERENCE_MIN", "60")) / 100
+    except ValueError:
+        return 0.6
+
+
 def event_log_enabled() -> bool:
     """Zapis događaja u data/logs; uključuje se u Postavke > Kamere (CAM_EVENT_LOG). Monitor ih prikazuje i bez toga."""
     return os.environ.get("CAM_EVENT_LOG", "ne").lower() not in ("", "off", "0", "ne")
@@ -348,6 +356,19 @@ class CheckoutGuard:
             else:
                 clusters.append([take])
         return clusters
+
+    @staticmethod
+    def _last_take(takes: list) -> list:
+        """Samo zadnje uzimanje (najnovije sa svake kamere unutar TAKE_MERGE_SECONDS): kad kupac premeće korpu,
+        ranija uzimanja (vraćena, a kamera to nije vidjela) bi inače ušla u poređenje i olakšala prolaz."""
+        if not takes:
+            return []
+        latest = max(take[2] for take in takes)
+        per_camera: dict[str, tuple] = {}
+        for take in sorted(takes, key=lambda item: item[2]):
+            if take[2] >= latest - TAKE_MERGE_SECONDS:
+                per_camera[take[3]] = take
+        return sorted(per_camera.values(), key=lambda item: item[2])
 
     @property
     def counting_a(self) -> bool:
@@ -1121,7 +1142,11 @@ class CheckoutGuard:
             self._warm_references(product_code)
             self._b_scan_before = self._zone_b_rois()
             if recent_take:
-                takes, self._takes = self._takes, []
+                takes, self._takes = self._last_take(self._takes), self._takes
+                if len(takes) < len(self._takes):
+                    self.log("zona-A", f"uz skenirani artikal poredim samo zadnje uzimanje ({len(takes)} slika), "
+                                       f"{len(self._takes) - len(takes)} ranijih se ne računa")
+                self._takes = []
                 self._wait_for_zone_b(takes)
                 return True
             self._pending_until = now + TAKEN_WAIT
@@ -1573,7 +1598,7 @@ class CheckoutGuard:
             result.append(max(best, scores[index] or 0.0))
         return result
 
-    def _reference_problem(self, image: np.ndarray | None, score: float | None = 1.0) -> str:
+    def _reference_problem(self, image: np.ndarray | None, score: float | None = 1.0, minimum: float | None = None) -> str:
         """Zašto slika nije dobra za učenje (prazno = dobra): ruka ili osoba na slici, ili slabo liči na artikal."""
         if image is None or not image.size:
             return "nema slike"
@@ -1591,7 +1616,7 @@ class CheckoutGuard:
                     return "osoba na slici"
             except Exception as error:
                 print(f"YOLOX: {error}")
-        minimum = reference_min_score()
+        minimum = reference_min_score() if minimum is None else minimum
         if score is None or score < minimum:
             shown = "-" if score is None else f"{score:.0%}"
             return f"slabo liči na artikal ({shown}, treba {minimum:.0%})"
@@ -2025,7 +2050,9 @@ class CheckoutGuard:
                 verdict, problems = "mismatch", problems + [SIZE_PROBLEM]
                 self.last_problems = problems
         scores = self._label_crop_scores([item for _, item, _ in items], list(self.crop_scores) + [None] * len(items), hits)
-        crop_problems = [self._reference_problem(item, scores[index]) for index, (_, item, _) in enumerate(items)]
+        # Novi artikal (još bez slika) poredi se samo sa uzetim iz zone A, druga kamera i ugao: niži prag, inače se nikad ne nauči.
+        minimum = first_reference_min() if score_product is None else None
+        crop_problems = [self._reference_problem(item, scores[index], minimum) for index, (_, item, _) in enumerate(items)]
         if self._mixed_box:
             crop_problems = ["kutija sa više deklaracija"] * len(items)
         checked = time.monotonic()
