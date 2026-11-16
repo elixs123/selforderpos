@@ -118,6 +118,9 @@ def reference_min_score() -> float:
         return 0.75
 
 
+FIRST_REFERENCE_SIDE = 100
+
+
 def first_reference_min() -> float:
     """Prag za prve slike novog artikla (CAM_FIRST_REFERENCE_MIN, zadano 60)."""
     try:
@@ -2051,8 +2054,11 @@ class CheckoutGuard:
                 self.last_problems = problems
         scores = self._label_crop_scores([item for _, item, _ in items], list(self.crop_scores) + [None] * len(items), hits)
         # Novi artikal (još bez slika) poredi se samo sa uzetim iz zone A, druga kamera i ugao: niži prag, inače se nikad ne nauči.
-        minimum = first_reference_min() if score_product is None else None
-        crop_problems = [self._reference_problem(item, scores[index], minimum) for index, (_, item, _) in enumerate(items)]
+        first = score_product is None
+        # Sitan izrez (npr. komadić sa kamere sa plafona) ne dobija niži prag: naučio bi se kao smeće.
+        crop_problems = [self._reference_problem(item, scores[index],
+                                                 first_reference_min() if first and min(item.shape[:2]) >= FIRST_REFERENCE_SIDE else None)
+                         for index, (_, item, _) in enumerate(items)]
         if self._mixed_box:
             crop_problems = ["kutija sa više deklaracija"] * len(items)
         checked = time.monotonic()
