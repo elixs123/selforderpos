@@ -53,7 +53,8 @@ def payment_allowed(guard, allow_without_cameras: bool = False) -> bool:
     if getattr(guard, "state", "") == "offline":
         return allow_without_cameras
     return (getattr(guard, "unscanned", 0) == 0 and getattr(guard, "zone_a_left", 0) == 0
-            and not getattr(guard, "checking", False) and not getattr(guard, "held_message", ""))
+            and not getattr(guard, "checking", False) and not getattr(guard, "held_message", "")
+            and not getattr(guard, "holding", False))
 
 
 def payment_block_reason(guard) -> str:
@@ -62,6 +63,8 @@ def payment_block_reason(guard) -> str:
         return ""
     if getattr(guard, "held_message", ""):
         return guard.held_message
+    if getattr(guard, "holding", False):
+        return "Kamera vidi artikal u ruci. Skenirajte ga ili ga odložite, pa platite."
     if getattr(guard, "unscanned", 0) > 0:
         return "Imate neskeniran artikal. Skenirajte ga prije plaćanja."
     if getattr(guard, "zone_a_left", 0) > 0:
@@ -72,11 +75,9 @@ def payment_block_reason(guard) -> str:
 
 
 def pay_enabled(guard, has_items: bool, allow_without_cameras: bool = False) -> bool:
-    """Plati je aktivno čim ima artikala; zabranjeno plaćanje objasni poruka (payment_block_reason), a ne sivo dugme.
-    Sivo ostaje samo kad server kamera ne radi, a rad bez kamera nije dozvoljen."""
-    if not has_items:
-        return False
-    return allow_without_cameras or guard is None or getattr(guard, "state", "") != "offline"
+    """Plati je sivo dok kamere vide neskeniran artikal (ili artikle u zoni A, artikal u ruci, provjeru u toku);
+    zeleno tek kad je sve skenirano. Razlog piše u poruci na ekranu."""
+    return has_items and payment_allowed(guard, allow_without_cameras)
 
 
 class ScanScreen(QWidget):
@@ -456,6 +457,9 @@ class ScanScreen(QWidget):
         if self._pay_allowed():
             self.pay_requested.emit()
             return
+        self.show_pay_blocked()
+
+    def show_pay_blocked(self) -> None:
         reason = payment_block_reason(self.guard) or "Plaćanje još nije moguće. Pozovite osoblje."
         self._alert_until = time.monotonic() + ALERT_SECONDS
         self.alert.show_message(reason + " Ako niste sigurni, pritisnite Pozovi osoblje.", "Prije plaćanja")

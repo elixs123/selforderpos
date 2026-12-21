@@ -46,6 +46,18 @@ def test_counts_rotated_label():
     assert count_declarations(cv2.warpAffine(image, turn, (640, 480), borderValue=(130, 130, 130))) == 1
 
 
+def test_glare_across_red_strip_counts_label_once():
+    image = box_with_labels(1)
+    image[170:185, 190:210] = (250, 250, 250)  # odsjaj poklopca presiječe crvenu traku na dva dijela
+    assert count_declarations(image) == 1
+
+
+def test_label_with_short_red_strip_is_counted():
+    image = box_with_labels(1)
+    image[120:200, 190:210] = (245, 245, 245)  # odsjaj prekrije veći dio crvene trake
+    assert count_declarations(image) == 1
+
+
 def test_red_and_green_print_without_white_field_is_not_a_label():
     image = np.full((480, 640, 3), 130, dtype=np.uint8)
     image[100:220, 100:160] = (40, 160, 60)
@@ -122,6 +134,36 @@ def test_labels_of_previous_box_are_forgotten(monkeypatch, tmp_path):
     guard = armed_guard(monkeypatch, tmp_path, 2)
     guard._finish("accepted", "ok", "Kutija odgovara.")
     assert guard._labels_taken_from_a(time.monotonic()) == 0
+
+
+def test_one_bad_frame_does_not_raise_the_count(monkeypatch, tmp_path):
+    readers = {"A": FakeReader(), "B": FakeReader()}
+    guard = make_guard(monkeypatch, tmp_path, readers)
+    now = time.monotonic()
+    two = find_declarations(box_with_labels(2))
+    for age in (4, 3, 2):
+        guard._note_labels("A", two, now - age)
+    guard._note_labels("A", two + [(two[1][0] + 80, two[1][1], two[1][2])], now - 1)  # odsjaj: jedna "deklaracija" više
+    assert guard._labels_taken_from_a(now) == 2
+
+
+def test_labels_are_remembered_after_rejection_and_cancel(monkeypatch, tmp_path):
+    readers = {"A": FakeReader(), "B": FakeReader()}
+    guard = make_guard(monkeypatch, tmp_path, readers)
+    now = time.monotonic()
+    guard._note_labels("A", find_declarations(box_with_labels(2)), now - 2)
+    guard._note_labels("A", [], now - 1)  # kupac drži kutiju u ruci
+    guard._finish("rejected", "not_taken", "Vratite artikal i pokušajte ponovo.")
+    guard.cancel()
+    assert guard._labels_taken_from_a(time.monotonic()) == 2
+
+
+def test_count_found_after_scan_opens_labels_screen(monkeypatch, tmp_path):
+    guard = armed_guard(monkeypatch, tmp_path, 1)
+    assert guard.state == "waiting_place"
+    guard._need_labels(2, "zona A")
+    assert guard.state == "waiting_labels"
+    assert guard.labels_missing == 1
 
 
 def test_group_declarations_splits_far_boxes():

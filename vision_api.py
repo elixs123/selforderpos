@@ -49,6 +49,7 @@ def snapshot(guard, boot: str) -> dict:
         "zone_a_left": int(getattr(guard, "zone_a_left", 0)),
         "alert": bool(getattr(guard, "alert", False)),
         "held": str(getattr(guard, "held_message", "")),
+        "holding": bool(getattr(guard, "holding", False)),
         "guess": str(getattr(guard, "unscanned_guess", "")),
         "counter_problem": str(getattr(guard, "counter_problem", "")),
         "tamper": {str(name): str(problem) for name, problem in dict(getattr(guard, "tamper_problems", {})).items()},

@@ -148,6 +148,7 @@ class MainWindow(QMainWindow):
         self.camera_timer = QTimer(self)
         self.camera_timer.timeout.connect(self.check_cameras)
         self.camera_timer.timeout.connect(self.check_exit)
+        self.camera_timer.timeout.connect(self.check_payment)
         self.camera_timer.timeout.connect(self.check_idle)
         self.last_activity = time.monotonic()
         self.activity_filter = ActivityFilter(self.mark_activity)
@@ -435,9 +436,23 @@ class MainWindow(QMainWindow):
 
     def show_payment(self) -> None:
         if not payment_allowed(self.guard, self.settings.allow_without_cameras):
+            # Povratak sa kartice/QR (Odustani) dok je plaćanje zaključano: na skeniranje, ne ostaje na kartici.
+            if self.screens.currentWidget() is not self.scan:
+                self.payment_blocked()
             return
         self.screens.setCurrentWidget(self.payment)
         self.payment.begin(self.settings.demo_payments)
+
+    def check_payment(self) -> None:
+        """Na ekranu plaćanja (prije kartice/QR): ako kamere u međuvremenu vide artikal u ruci ili u zoni A, neskeniran
+        artikal ili provjeru u toku, kupac se vraća na skeniranje. Ranije se to provjeravalo samo pri dodiru Plati."""
+        if self.screens.currentWidget() is self.payment and not payment_allowed(self.guard, self.settings.allow_without_cameras):
+            self.payment_blocked()
+
+    def payment_blocked(self) -> None:
+        self.back_to_scan()
+        if self.screens.currentWidget() is self.scan:
+            self.scan.show_pay_blocked()
 
     def back_to_scan(self) -> None:
         if self.card.locked:
@@ -451,6 +466,10 @@ class MainWindow(QMainWindow):
         self.scan.resume()
 
     def show_waiting(self, screen: PaymentWaitScreen) -> None:
+        # Zadnja provjera prije naplate: poslije naplate kartice se fiskalni račun mora odštampati.
+        if not payment_allowed(self.guard, self.settings.allow_without_cameras):
+            self.payment_blocked()
+            return
         self.screens.setCurrentWidget(screen)
         screen.begin(self.settings, self.sale_id)
 

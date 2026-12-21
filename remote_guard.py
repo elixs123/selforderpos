@@ -48,6 +48,7 @@ class RemoteGuard:
         self.zone_a_left = 0
         self.alert = False
         self.held_message = ""
+        self.holding = False
         self.checking = False
         self.labels_required = 0
         self.outcome: Outcome | None = None
@@ -265,6 +266,7 @@ class RemoteGuard:
             self.zone_a_left = int(data.get("zone_a_left") or 0)
             self.alert = bool(data.get("alert"))
             self.held_message = "" if time.monotonic() < self._held_quiet_until else str(data.get("held") or "")
+            self.holding = bool(data.get("holding"))
             self.checking = bool(data.get("checking"))
             self.labels_required = int(data.get("labels_required") or 0)
             self.unscanned_guess = str(data.get("guess") or "")
@@ -295,6 +297,7 @@ class RemoteGuard:
             self.zone_a_left = 0
             self.alert = False
             self.held_message = ""
+            self.holding = False
             self.checking = False
             self.state = "offline"
             self.message = "Pogrešan CAM_SERVER_TOKEN." if error.status == 401 else "Server kamera nije dostupan. Pozovite osoblje."

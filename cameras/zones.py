@@ -17,32 +17,53 @@ class Zone(tuple):
     """Okvir zone (lijevo, gore, širina, visina) u razmjeru 0-1; polygon je neobavezan slobodno nacrtan oblik unutar okvira.
 
     exclude su dijelovi zone koje kamera ne gleda (npr. ljestve, pločice): popune se neutralnom sivom kao i ono van zone.
+    reflect su dijelovi zone sa odsjajem (sjajna ploča pored stola): kamera ih gleda, ali predmet koji je cijeli
+    unutar njih je odsjaj i ne broji se; visok artikal koji stoji na stolu, a vrh mu pada u taj dio, se broji.
     """
 
     polygon: tuple[tuple[float, float], ...] = ()
     exclude: tuple[tuple[tuple[float, float], ...], ...] = ()
+    reflect: tuple[tuple[tuple[float, float], ...], ...] = ()
 
-    def __new__(cls, box, polygon=(), exclude=()):
+    def __new__(cls, box, polygon=(), exclude=(), reflect=()):
         zone = super().__new__(cls, (float(value) for value in box))
         zone.polygon = tuple((float(x), float(y)) for x, y in polygon)
         zone.exclude = tuple(tuple((float(x), float(y)) for x, y in area) for area in exclude)
+        zone.reflect = tuple(tuple((float(x), float(y)) for x, y in area) for area in reflect)
         return zone
 
 
 def _decode(value) -> Zone:
     if isinstance(value, dict):
-        return Zone(value["box"], value.get("polygon", ()), value.get("exclude", ()))
+        return Zone(value["box"], value.get("polygon", ()), value.get("exclude", ()), value.get("reflect", ()))
     return Zone(value)
 
 
 def _encode(zone: Zone):
     polygon, exclude = getattr(zone, "polygon", ()), getattr(zone, "exclude", ())
-    if not polygon and not exclude:
+    reflect = getattr(zone, "reflect", ())
+    if not polygon and not exclude and not reflect:
         return list(zone)
     data = {"box": list(zone), "polygon": [list(point) for point in polygon]}
     if exclude:
         data["exclude"] = [[list(point) for point in area] for area in exclude]
+    if reflect:
+        data["reflect"] = [[list(point) for point in area] for area in reflect]
     return data
+
+
+def in_reflection(zone: Zone | None, width: int, height: int, offset: tuple[int, int], box) -> bool:
+    """Okvir predmeta (x1, y1, x2, y2 na izrezu zone) je cijeli unutar odsjaja: uglovi i sredina su u istom dijelu."""
+    areas = getattr(zone, "reflect", ())
+    if not areas:
+        return False
+    x1, y1, x2, y2 = (float(value) for value in box[:4])
+    points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), ((x1 + x2) / 2, (y1 + y2) / 2)]
+    for area in areas:
+        polygon = np.array([[px * width - offset[0], py * height - offset[1]] for px, py in area], np.float32)
+        if all(cv2.pointPolygonTest(polygon, (x, y), False) >= 0 for x, y in points):
+            return True
+    return False
 
 
 def load_zones() -> dict[str, Zone]:

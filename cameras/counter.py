@@ -21,6 +21,8 @@ MATCH_IOU = 0.3
 # 4 (avion): YOLOX zna cijeli inox sto na kameri sa plafona vidjeti kao avion, pa zona A ostane "puna".
 IGNORED_CLASSES = {0, 4, 56, 57, 58, 59, 60, 61, 62, 63, 66, 68, 69, 70, 71, 72}
 DEFAULT_CAMERAS = "A2,B2"
+# Najveći dio zone koji jedan artikal smije pokriti; veći okvir je sto.
+MAX_ITEM_SHARE = 0.75
 # YOLOX zna "izgubiti" artikal koji se preklapa sa drugim; manji broj u zoni B vrijedi tek kad je toliko stabilan.
 B_DROP_SECONDS = 8.0
 # Isto u zoni A: "uzeto više artikala" vrijedi tek kad YOLOX toliko dugo vidi manjak od 2 i više.
@@ -80,9 +82,13 @@ class ObjectCounter:
             partial.rename(path)
         return path
 
-    def detect(self, image: np.ndarray, ignored: set[int] | None = None) -> list[np.ndarray]:
+    def detect(self, image: np.ndarray, ignored: set[int] | None = None, min_confidence: float | None = None) -> list[np.ndarray]:
         skipped = IGNORED_CLASSES if ignored is None else ignored
-        return [box for _, _, box in self.detections(image, MIN_CONFIDENCE, skipped)]
+        min_confidence = MIN_CONFIDENCE if min_confidence is None else min_confidence
+        # Okvir preko skoro cijele zone je sam sto (YOLOX ga vidi kao avion, kofer...), ne artikal.
+        limit = MAX_ITEM_SHARE * image.shape[0] * image.shape[1] if image is not None and image.size else 0
+        return [box for _, _, box in self.detections(image, min_confidence, skipped)
+                if not limit or (box[2] - box[0]) * (box[3] - box[1]) <= limit]
 
     def detections(
         self, image: np.ndarray, min_confidence: float = MIN_CONFIDENCE, skipped: set[int] = frozenset(),

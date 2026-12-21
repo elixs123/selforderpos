@@ -23,7 +23,7 @@ from declarations import find_declarations, group_declarations, near
 import labels
 from counter import ZoneALedger, ZoneBLedger, counting_cameras, get_counter, unmatched
 from watcher import BasketTracker, ZoneWatcher, looks_like_item, main_box, removed_items, separate_items
-from zones import crop, load_zones, zones_changed_at
+from zones import crop, in_reflection, load_zones, to_pixels, zones_changed_at
 from clips import ClipRecorder
 from tamper import TamperCheck
 
@@ -56,11 +56,22 @@ HOLD_TAKEN_SECONDS = 8.0
 EXTRA_BLOB_SHARE = 0.25
 HOLD_PLACE_SECONDS = 10.0
 HOLD_GRACE_SECONDS = 2.5
+# Plati (i početak plaćanja na kasi) se zaključa čim kamere C toliko vide artikal u ruci; poruka kupcu ide tek poslije
+# HOLD_SCAN_SECONDS. Ranije je kupac stigao platiti i odštampati račun dok drži artikal (prvih 5 s ništa nije blokiralo).
+HOLD_BLOCK_SECONDS = 1.0
+# Zona A je prazna tek kad YOLOX ovoliko dugo ne vidi artikal u njoj: jedna-dvije slike bez artikla (zaklonjen, odsjaj)
+# su otključavale Plati iako su u zoni A ostali neskenirani artikli.
+ZONE_A_CLEAR_SECONDS = 6.0
+# Deklaracije na kutiji u zoni B se broje na ovoliko zadnjih slika (svake LABEL_LOOK_SECONDS), ne samo na jednoj.
+LABEL_B_READS = 12
 ZONE_B_QUIET_SECONDS = 3.0
 MAX_TAKES = 30
 TAKE_CLUSTER_SECONDS = 4.0
 COUNT_SECONDS = 0.7
 CHECK_WAIT_SECONDS = 5.0
+# YOLOX kese i pakovanja u zoni A vidi slabo (kesa kafe kao "zmaj" 0,33), a sa obje strane ga provjerava i sto;
+# razlika od praznog stola nije upotrebljiva jer sjena kupca na inox stolu mijenja sliku isto kao artikal.
+ZONE_A_MIN_CONFIDENCE = 0.25
 LEARNED_MIN = 3
 PRODUCT_MIN_SCORE = float(os.environ.get("CAM_PRODUCT_THRESHOLD", "0.8"))
 RIVAL_MARGIN = float(os.environ.get("CAM_RIVAL_MARGIN", "0.02"))
@@ -162,6 +173,13 @@ def zone_of(camera: str) -> str:
     return camera[0]
 
 
+def steady(counts: list[int]) -> int:
+    """Najveći broj koji se ponovio bar na dvije slike (ruka dok pomjera kutiju sakrije deklaracije, pa manji brojevi
+    ne smiju prevagnuti; jedna slika sa odsjajem ne smije dodati deklaraciju). Sa samo jednom slikom: njen broj."""
+    repeated = [value for value in set(counts) if counts.count(value) >= 2]
+    return max(repeated) if repeated else max(counts, default=0)
+
+
 def item_from(frame: np.ndarray, offset: tuple[int, int], box: tuple[int, int, int, int]) -> np.ndarray:
     x, y, w, h = box
     offset_x, offset_y = offset
@@ -204,6 +222,8 @@ class CheckoutGuard:
         self._held_since: float | None = None
         self._held_seen = -1000.0
         self._held_state = ""
+        self._zone_a_seen_at = -1000.0
+        self._label_b_seen: list[int] = []
         self.state = "learning"
         self.message = "Zona A mora biti prazna dok kamera uči pozadinu..."
         self.basket_status = "učim praznu zonu"
@@ -402,6 +422,7 @@ class CheckoutGuard:
                 "count": ledger.count, "pending": ledger.pending, "expected": ledger.expected,
                 "live": self._is_live(name), "ready": tracker.ready, "moved": tracker.moved,
                 "motion": round(tracker.motion_ratio, 4), "hand": bool(self.hand_shapes.get(name)),
+                "occupancy": round(tracker.occupancy, 4),
             }
         return {"counting": self.counting_a, "ignored": self._zone_a_ignored, "cameras": result}
 
@@ -418,8 +439,24 @@ class CheckoutGuard:
                 or any(take[3].endswith(EXTRA_MARK) for take in self._takes))
 
     @property
+    def holding(self) -> bool:
+        """Kamere C vide artikal u ruci dok kupac ne nosi skenirani artikal: kasa odmah zaključa Plati i plaćanje."""
+        if self._held_since is None or self.state in CARRY_STATES or self.state == "waiting_place":
+            return False
+        return time.monotonic() - self._held_since >= HOLD_BLOCK_SECONDS
+
+    @property
     def checking(self) -> bool:
-        return self._check_pending_since is not None and time.monotonic() - self._check_pending_since < CHECK_WAIT_SECONDS
+        """Kasa ne pušta Plati dok je ovo True ('Kasa još provjerava'): kupac ne smije platiti prije nego kamere potvrde
+        da iz zone A nije uzet neskeniran artikal."""
+        if self._check_pending_since is not None and time.monotonic() - self._check_pending_since < CHECK_WAIT_SECONDS:
+            return True
+        if self.counting_a and time.monotonic() - self._zone_a_seen_at < ZONE_A_CLEAR_SECONDS:
+            return True
+        # Brojač vidi manje artikala u zoni A, a to još nije potvrdio (~1,5 s): kupac koji uzme artikal i odmah
+        # pritisne Plati čeka dok se ne potvrdi da je uzet neskeniran artikal.
+        return any(ledger.pending is not None and ledger.count is not None and ledger.pending < ledger.count
+                   for ledger in self.a_ledgers.values())
 
     def _load_sizes(self) -> dict:
         try:
@@ -480,11 +517,22 @@ class CheckoutGuard:
         if counter is None:
             return None
         try:
-            before_boxes, after_boxes = counter.detect(before), counter.detect(after)
+            before_boxes, after_boxes = self._detect_items(counter, name, before), self._detect_items(counter, name, after)
         except Exception as error:
             self.log(f"zona-{name}", f"YOLOX greška: {error}")
             return None
         return len(before_boxes), len(after_boxes), unmatched(before_boxes, after_boxes)
+
+    def _detect_items(self, counter, name: str, image: np.ndarray) -> list:
+        """YOLOX okviri na izrezu zone, bez predmeta koji su cijeli u odsjaju (zone.reflect)."""
+        boxes = counter.detect(image, min_confidence=ZONE_A_MIN_CONFIDENCE if zone_of(name) == "A" else None)
+        zone = self.zones.get(name)
+        frame = self.latest(name) if getattr(zone, "reflect", ()) else None
+        if frame is None:
+            return boxes
+        height, width = frame.shape[:2]
+        x, y, _, _ = to_pixels(zone, width, height)
+        return [box for box in boxes if not in_reflection(zone, width, height, (x, y), box)]
 
     def _arrived_in_change(self, name: str, shape: tuple, arrived: list) -> list:
         """Novi artikal mora imati promjenu na slici u odnosu na stanje prije odlaganja; artikal koji je već bio u zoni B (a YOLOX ga je prije promašio) se ne računa."""
@@ -587,12 +635,14 @@ class CheckoutGuard:
                     if frame is not None:
                         jobs.append(("B", name, crop(frame, self.zones.get(name))[0].copy()))
             epoch = self._job_id
-        results = [(zone, name, len(counter.detect(image))) for zone, name, image in jobs]
+        results = [(zone, name, len(self._detect_items(counter, name, image))) for zone, name, image in jobs]
         with self._lock:
             if self.busy or epoch != self._job_id:
                 return
             changed = False
             for zone, name, count in results:
+                if zone == "A" and count > self._zone_a_ignored:
+                    self._zone_a_seen_at = time.monotonic()
                 ledger = self.a_ledgers[name] if zone == "A" else self.b_ledgers[name]
                 if ledger.observe(count):
                     changed = True
@@ -728,6 +778,7 @@ class CheckoutGuard:
             self.log("osoblje", f"osoblje je poništilo {self.unscanned} neskeniranih artikala"
                                 f"{f', zanemarujem {self.zone_a_count} artikala u zoni A' if self.zone_a_left else ''}")
             self._zone_a_ignored = self.zone_a_count
+            self._zone_a_seen_at = -1000.0
             self.unscanned_guess, self._guessed_take = "", None
             self._takes = []
             self._placed_unscanned = {}
@@ -747,6 +798,7 @@ class CheckoutGuard:
                 return
             self.log("kupovina", "nova kupovina: stanje zona od prošle kupovine je obrisano")
             self._zone_a_ignored = 0
+            self._zone_a_seen_at = -1000.0
             self.unscanned_guess, self._guessed_take = "", None
             self._takes = []
             self._placed_unscanned = {}
@@ -999,7 +1051,10 @@ class CheckoutGuard:
 
     def _finish(self, kind: str, verdict: str, message: str) -> None:
         self._outcome_number += 1
-        self._label_seen.clear()
+        # Deklaracije se zaborave tek kad je prihvaćena kutija sa deklaracijama; poslije odbijanja kupac istu kutiju
+        # (često već u ruci) skenira ponovo, a dok se skeniraju drugi artikli kutija u korpi ostaje ista.
+        if kind == "accepted" and self._weighed:
+            self._label_seen.clear()
         self.outcome = Outcome(self._outcome_number, kind, verdict, self.barcode, self.product_code, message)
         self.count_event(f"{kind}:{verdict}")
         if verdict not in SYSTEM_REJECTIONS:
@@ -1033,15 +1088,27 @@ class CheckoutGuard:
             self.labels_required = counted
         if self._mixed_box:
             self.product_code, self.product_name = None, "kutija sa više deklaracija"
+        if self.labels_missing and self.state in ("waiting_take", "waiting_place"):
+            # Broj stigne i poslije skeniranja: kasa tek tada otvori ekran za ostale deklaracije.
+            self._show_labels()
 
     def _label_loop(self) -> None:
-        cameras = [name for name in self.cameras_a if name in PRIMARY_CAMERAS] or list(self.cameras_a)
+        # Sve kamere zone A (A, A2, A3): kutiju u korpi svaka vidi iz drugog ugla, pa deklaraciju koju jedna ne vidi
+        # (pokrivena, odsjaj) vidi druga. Broj se ne sabira, uzima se najveći ponovljeni (_labels_taken_from_a).
+        cameras = list(self.cameras_a)
         while self._running:
             for name in cameras:
                 frame = self.latest(name)
                 if frame is not None:
                     roi, _ = crop(frame, self.zones.get(name))
                     self._note_labels(name, find_declarations(roi), time.monotonic())
+            if self._weighed and (self.zone_b_armed or self._judging):
+                # Kutija sa vage u zoni B: deklaracije se broje na više slika svih kamera zone B. Iz zone A ih kamere
+                # često ne vide sve (kutija na rubu zone A), a jedna slika pri odlaganju zna promašiti.
+                frames = {name: (frame, None) for name in self.cameras_b if (frame := self.latest(name)) is not None}
+                counted = self._labels_new_in_b(frames)
+                with self._lock:
+                    self._label_b_seen = (self._label_b_seen + [counted])[-LABEL_B_READS:]
             time.sleep(LABEL_LOOK_SECONDS)
 
     def _note_labels(self, camera: str, found: list, now: float) -> None:
@@ -1053,16 +1120,20 @@ class CheckoutGuard:
                 self._label_seen.popleft()
 
     def _labels_taken_from_a(self, now: float) -> int:
-        """Koliko deklaracija ima kutija: prvo kutija koja je upravo otišla iz zone A, inače najveća koja je još u zoni."""
-        gone, present = 0, 0
+        """Koliko deklaracija ima kutija: prvo kutija koja je upravo otišla iz zone A, inače najveća koja je još u zoni.
+
+        Uzima se najveći broj koji se ponovio (steady): jedna slika sa odsjajem može pokazati deklaraciju više."""
+        gone, present = [], []
         for moment, camera, found in self._label_seen:
             if now - moment > LABEL_MEMORY_SECONDS:
                 continue
-            for group in group_declarations(found):
-                present = max(present, len(group))
-                if not any(near(label, self._label_now.get(camera, [])) for label in group):
-                    gone = max(gone, len(group))
-        return gone or present
+            groups = group_declarations(found)
+            present.append(max(len(group) for group in groups))
+            left = [len(group) for group in groups
+                    if not any(near(label, self._label_now.get(camera, [])) for label in group)]
+            if left:
+                gone.append(max(left))
+        return steady(gone) or steady(present)
 
     def _labels_new_in_b(self, frames: dict) -> int:
         counted = 0
@@ -1160,7 +1231,7 @@ class CheckoutGuard:
 
     def cancel(self) -> None:
         with self._lock:
-            self._label_seen.clear()
+            # Deklaracije se ne zaborave: kupac poslije prekida istu kutiju iz ruke skenira ponovo.
             for watcher in self.watchers.values():
                 watcher.disarm()
             self._pending_until = None
@@ -1243,6 +1314,7 @@ class CheckoutGuard:
                 "taken", self.barcode, self.product_code, self.product_name, f"A{index + 1}", crop_image=item)
         before, self._b_scan_before = self._b_scan_before or self._zone_b_rois(), {}
         self._b_before = {}
+        self._label_b_seen = []
         for name, watcher in self.watchers.items():
             roi = before.get(name)
             if roi is None:
@@ -1826,6 +1898,13 @@ class CheckoutGuard:
             if not self.busy and not self._takes:
                 self._set("ready", "Uzmite artikal i skenirajte ga.")
             return
+        primary = [name for name in self.cameras_a if name in PRIMARY_CAMERAS]
+        if (primary and camera not in primary and not self.zone_b_armed and self._pending_until is None
+                and not any(take[3] in primary and now - take[2] <= TAKE_MERGE_SECONDS for take in self._takes)):
+            # A i A3 vide i prolaz pored stola: same ne javljaju uzimanje, samo uz glavnu kameru (A2) ili dok se čeka
+            # skenirani artikal (tada daju drugi ugao za prepoznavanje).
+            self.log(f"zona-{camera}", "uzimanje bez glavne kamere se ne računa")
+            return
         self.basket_status = f"uzet artikal, ostalo {occupancy:.0%}"
         previous = self.trackers[camera].previous_stable
         if camera not in self._a_baseline and previous is not None and previous[0] is not None:
@@ -1961,7 +2040,7 @@ class CheckoutGuard:
             watcher.disarm()
         crops = [item for _, item, _ in items]
         if self._weighed:
-            self._need_labels(self._labels_new_in_b(frames), "zona B")
+            self._need_labels(max(self._labels_new_in_b(frames), steady(self._label_b_seen)), "zona B")
         if self.labels_missing:
             # Kutija je odložena prije nego su skenirane sve deklaracije: ne provjerava se dok se ne skeniraju.
             for watcher in self.watchers.values():
@@ -2101,6 +2180,16 @@ class CheckoutGuard:
                 else:
                     self._set("mismatch", "Artikal ne odgovara: " + ", ".join(problems) + ". Uklonite ga i odložite skenirani artikal.")
                 return
+            if self._weighed:
+                # Dok se kutija provjeravala, kamere zone B su je gledale još 1-3 s: ako sada vide više deklaracija
+                # nego što je skenirano, kutija se ne prihvata dok se ne skeniraju sve (gastro sa 4 deklaracije).
+                self._need_labels(steady(self._label_b_seen), "zona B, poslije provjere")
+                if self.labels_missing:
+                    for watcher in self.watchers.values():
+                        watcher.rearm()
+                    self._armed_at = time.monotonic()
+                    self._set("waiting_labels", self._labels_message())
+                    return
             message = "Artikal prvi put viđen, naučen." if verdict == "learned" else "Artikal odgovara."
             if self._mixed_box:
                 message = "Kutija odgovara."

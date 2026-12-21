@@ -1,61 +1,54 @@
 import cv2
 import numpy as np
 
-MIN_STRIP_AREA = 300
-MIN_STRIP_RATIO = 2.5
-MIN_STRIP_FILL = 0.6
-MIN_FIELD_SHARE = 0.25
-FIELD_DISTANCE = (0.35, 1.3)
-FIELD_SIDEWAYS = 0.6
-MAX_PRINT_SATURATION = 70
-MIN_PRINT_CONTRAST = 25
+# px na slici sa dužom stranicom 1000 px; za veće slike raste sa kvadratom. Kamera A (dalji ugao) i zumirana A3 vide
+# deklaraciju sitnije od A2: sa 1500 nijedna nije našla nijednu, sa 300 A2 vidi lažne (drugi zeleni artikli).
+MIN_FIELD_AREA = 600
+MIN_FIELD_FILL = 0.55
+MAX_FIELD_RATIO = 4.0
+LABEL_REACH = 1.3  # bijelo polje i crvena traka su do 1,3 dužine zelenog polja od njega
+MIN_RED_SHARE = 0.08
+MIN_WHITE_SHARE = 0.5
 GROUP_DISTANCE = 2.5
 
 
-def _components(mask: np.ndarray, min_area: float) -> list[tuple[np.ndarray, int]]:
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
-    return [(labels == index, int(stats[index, cv2.CC_STAT_AREA])) for index in range(1, count)
-            if stats[index, cv2.CC_STAT_AREA] >= min_area]
-
-
 def find_declarations(image: np.ndarray | None) -> list[tuple[float, float, float]]:
-    """Deklaracije sa vage na slici (x, y, dužina): crvena traka uz rub, bijelo polje sa barkodom pa zeleno polje sa znakom."""
+    """Deklaracije sa vage na slici (x, y, dužina): zeleno polje sa znakom, uz njega bijelo polje sa barkodom i crvena traka.
+
+    Broji se po zelenom polju jer ga svaka deklaracija ima tačno jedno i veliko je; crvenu traku odsjaj sa prozirnog
+    poklopca presiječe (jedna deklaracija se brojala dvaput) ili skrati (deklaracija se nije brojala)."""
     if image is None or not image.size:
         return []
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    kernel = np.ones((3, 3), np.uint8)
     red = cv2.inRange(hsv, (0, 110, 70), (10, 255, 255)) | cv2.inRange(hsv, (170, 110, 70), (180, 255, 255))
     green = cv2.inRange(hsv, (35, 90, 60), (85, 255, 255))
-    red = cv2.morphologyEx(red, cv2.MORPH_OPEN, kernel)
-    green = cv2.morphologyEx(green, cv2.MORPH_OPEN, kernel)
-    fields = []
-    for field, area in _components(green, MIN_STRIP_AREA * MIN_FIELD_SHARE):
-        ys, xs = np.nonzero(field)
-        fields.append((np.array([xs.mean(), ys.mean()]), area))
+    white = cv2.inRange(hsv, (0, 0, 150), (180, 60, 255))
+    scale = max(image.shape[:2]) / 1000.0
+    close = max(3, int(9 * scale)) | 1
+    green = cv2.morphologyEx(green, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # Slova PENNY i odsjaj prave rupe u zelenom polju; zatvaranje ga spoji u jedno.
+    green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(green)
     found = []
-    for strip, area in _components(red, MIN_STRIP_AREA):
-        ys, xs = np.nonzero(strip)
-        (center_x, center_y), (first, second), angle = cv2.minAreaRect(np.column_stack((xs, ys)).astype(np.float32))
-        length, width = max(first, second), min(first, second)
-        if width <= 0 or length / width < MIN_STRIP_RATIO or area / (length * width) < MIN_STRIP_FILL:
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        if area < MIN_FIELD_AREA * scale * scale:
             continue
-        radians = np.deg2rad(angle if first >= second else angle + 90)
-        axis = np.array([np.cos(radians), np.sin(radians)])
-        center = np.array([center_x, center_y])
-        for field_center, field_area in fields:
-            offset = field_center - center
-            along = abs(float(offset @ axis))
-            across = float(np.linalg.norm(offset - (offset @ axis) * axis))
-            if along > FIELD_SIDEWAYS * length or not FIELD_DISTANCE[0] * length <= across <= FIELD_DISTANCE[1] * length:
-                continue
-            middle = (center + field_center) / 2
-            half = max(2, round(length * 0.1))
-            x, y = round(float(middle[0])), round(float(middle[1]))
-            window = hsv[max(0, y - half):y + half + 1, max(0, x - half):x + half + 1]
-            # Bijelo polje sa barkodom i tekstom: bez boje, a jak kontrast (sto i kutija su jednolični).
-            if window.size and window[..., 1].mean() <= MAX_PRINT_SATURATION and window[..., 2].std() >= MIN_PRINT_CONTRAST:
-                found.append((float(center_x), float(center_y), float(length)))
-                break
+        x, y, w, h = stats[index, :4]
+        ys, xs = np.nonzero(labels[y:y + h, x:x + w] == index)
+        (center_x, center_y), (first, second), _ = cv2.minAreaRect(np.column_stack((xs + x, ys + y)).astype(np.float32))
+        length, width = max(first, second), min(first, second)
+        if width <= 0 or area / (first * second) < MIN_FIELD_FILL or length / width > MAX_FIELD_RATIO:
+            continue
+        reach = int(LABEL_REACH * length)
+        left, top = max(0, x - reach), max(0, y - reach)
+        right, bottom = min(image.shape[1], x + w + reach), min(image.shape[0], y + h + reach)
+        field = (labels[top:bottom, left:right] == index).astype(np.uint8)
+        around = ((cv2.distanceTransform(1 - field, cv2.DIST_L2, 3) <= reach) & (field == 0)).astype(np.uint8) * 255
+        red_near = cv2.countNonZero(red[top:bottom, left:right] & around)
+        white_near = cv2.countNonZero(white[top:bottom, left:right] & around)
+        if red_near >= MIN_RED_SHARE * area and white_near >= MIN_WHITE_SHARE * area:
+            found.append((float(center_x), float(center_y), float(length)))
     return found
 
 
