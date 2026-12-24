@@ -34,9 +34,12 @@ INSERT INTO tHE_MoveItem (acKey, anNo, acIdent, acName, anQty, acUM, anPrice, ac
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
 """
 
+# anForPayBase = iznos za plaćanje; acPOSTerminalTransStatus = 'T' kad je terminal (kartica) odobrio. acName ostaje
+# prazan, a anTerminalID NULL (nema tabele terminala).
 INSERT_MOVE_CASH = """
-INSERT INTO tHE_MoveCash (acKey, anNo, acPayMethod, anAmount, acCurrency, anAmountCurr, acIsRefund, adTimeIns)
-VALUES (?, 1, ?, ?, 'KM', ?, 'F', ?)
+INSERT INTO tHE_MoveCash (acKey, anNo, acPayMethod, anAmount, acCurrency, anAmountCurr, acName, anForPayBase,
+    acPOSTerminalTransStatus, acIsRefund, adTimeIns, adTimeChg)
+VALUES (?, 1, ?, ?, 'KM', ?, '', ?, ?, 'F', ?, ?)
 """
 
 # Naplata karticom (Printec) ide i u _tHE_ECRLog, kao sa obične kase.
@@ -163,7 +166,8 @@ class ReceiptSync:
             total_net, total_vat, total, total, account, fiscal, created,
         )
         cursor.executemany(INSERT_MOVE_ITEM, lines)
-        cursor.execute(INSERT_MOVE_CASH, key, pay_method, total, total, created)
+        terminal_status = "T" if receipt["payment_method"] == "card" else "F"
+        cursor.execute(INSERT_MOVE_CASH, key, pay_method, total, total, total, terminal_status, created, created)
         if receipt["payment_method"] == "card":
             cursor.execute(INSERT_ECR_LOG, key, total, receipt.get("bank_id"), created, created.date(), cashreg_doc_type())
         connection.commit()

@@ -140,7 +140,8 @@ def test_fiscalized_receipt_is_sent_with_items_and_payment(store):
     assert milk[18] == approx(4.70)  # za platiti
 
     cash = server.rows("tHE_MoveCash")
-    assert cash == [(key, "K", approx(6.50), approx(6.50), cash[0][4])]
+    created = cash[0][6]
+    assert cash == [(key, "K", approx(6.50), approx(6.50), approx(6.50), "T", created, created)]
 
     row = store.unsynced()
     assert row == []
@@ -153,6 +154,7 @@ def test_qr_payment_uses_q(store):
     ReceiptSync(store, server.connect).send_pending()
     assert server.rows("tHE_Move")[0][9] == "Q"
     assert server.rows("tHE_MoveCash")[0][1] == "Q"
+    assert server.rows("tHE_MoveCash")[0][5] == "F"
 
 
 def test_receipt_waits_for_fiscal_number(store):
