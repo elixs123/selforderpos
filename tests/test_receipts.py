@@ -117,6 +117,19 @@ def test_receipt_opens_gate_only_once(tmp_path):
         assert not allowed and "već iskorišten" in reason
 
 
+def test_old_receipt_does_not_open_gate(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.delenv("GATE_RECEIPT_MINUTES", raising=False)
+    store = ReceiptStore(tmp_path / "kasa.db")
+    number = store.save(filled_cart(), "card")
+    store.mark_fiscal(number, True, "", "84366")
+    paid_at = datetime.fromisoformat(store.unsynced()[0]["created_at"])
+    allowed, reason = store.claim_for_gate("84366", paid_at + timedelta(minutes=31))
+    assert not allowed and "istekao" in reason
+    assert store.claim_for_gate("84366", paid_at + timedelta(minutes=10)) == (True, "račun pronađen")
+
+
 def test_unknown_receipt_does_not_open_gate(tmp_path):
     store = ReceiptStore(tmp_path / "kasa.db")
     number = store.save(filled_cart(), "card")

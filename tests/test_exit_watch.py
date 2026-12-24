@@ -131,10 +131,60 @@ def start(window):
     return calls
 
 
-def test_new_customer_starts_with_clean_zones(tmp_path):
+def test_new_customer_keeps_watching_previous_receipt(tmp_path):
     window, _ = fake_window(tmp_path, [100.0])
     assert start(window) == [True]
+    assert window.exit_watch is not None and not window.exit_watch["blocked"]
+
+
+def test_item_left_in_zone_a_taken_after_start_blocks_previous_receipt(tmp_path, monkeypatch):
+    """Kupac plati, dodirne 'Započni' i uzme artikal koji je ostao u zoni A: blokira se plaćeni račun."""
+    clock = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+    window, number = fake_window(tmp_path, clock)
+    window.guard.zone_a_left = 1
+    start(window)
+    clock[0] += app_module.NEW_SALE_SETTLE_SECONDS
+    check(window)
+    window.guard.unscanned, window.guard.zone_a_left = 1, 0
+    check_unpaid(window, clock)
+    assert window.exit_watch["blocked"]
+    assert not window.store.claim_for_gate("84366")[0]
+
+
+def test_new_customer_basket_does_not_block_previous_receipt(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+    window, number = fake_window(tmp_path, clock)
+    window.guard.zone_a_left = 0
+    start(window)
+    clock[0] += app_module.NEW_SALE_SETTLE_SECONDS
+    check(window)
+    window.guard.zone_a_left = 5
+    check(window)
+    window.guard.unscanned = 1
+    check_unpaid(window, clock)
+    assert not window.exit_watch["blocked"]
+    assert window.store.claim_for_gate("84366")[0]
+
+
+def test_lost_connection_does_not_unblock_gate(tmp_path, monkeypatch):
+    """RemoteGuard bez veze javlja 0 neskeniranih: to nije 'artikal je vraćen'."""
+    clock = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+    window, number = fake_window(tmp_path, clock)
+    window.guard.unscanned = 1
+    check_unpaid(window, clock)
+    window.guard.unscanned, window.guard.state = 0, "offline"
+    for _ in range(3):
+        clock[0] += 1
+        check(window)
+    assert window.exit_watch["blocked"]
+    assert not window.store.claim_for_gate("84366")[0]
+    window.guard.state = "ready"
+    check(window)
     assert window.exit_watch is None
+    assert window.store.claim_for_gate("84366")[0]
 
 
 def test_unpaid_item_of_previous_customer_is_not_forgotten(tmp_path):

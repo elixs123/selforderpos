@@ -404,17 +404,22 @@ class ScanScreen(QWidget):
         buttons.addWidget(self.pay_button, stretch=1)
         column.addLayout(buttons)
 
-        quit_button = QPushButton("Zatvori aplikaciju (test)")
-        quit_button.setFixedHeight(px(72))
-        quit_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        quit_button.setStyleSheet(
+        # Samo u demo načinu: na pravoj kasi bi kupac ugasio kasu bez PIN-a (zatvaranje je u Postavkama, iza PIN-a).
+        self.quit_button = QPushButton("Zatvori aplikaciju (test)")
+        self.quit_button.setFixedHeight(px(72))
+        self.quit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.quit_button.setStyleSheet(
             f"QPushButton {{ background: white; color: {MUTED_TEXT}; border: {px(2)}px solid {BORDER};"
             f" border-radius: {px(36)}px; font-size: {px(24)}px; font-weight: 700; }}"
             f"QPushButton:pressed {{ background: {BACKGROUND}; }}"
         )
-        quit_button.clicked.connect(self.quit_requested.emit)
-        column.addWidget(quit_button)
+        self.quit_button.clicked.connect(self.quit_requested.emit)
+        self.quit_button.setVisible(False)
+        column.addWidget(self.quit_button)
         return footer
+
+    def show_test_quit(self, visible: bool) -> None:
+        self.quit_button.setVisible(visible)
 
     def _on_barcode_entered(self) -> None:
         barcode = self.barcode_input.text().strip()

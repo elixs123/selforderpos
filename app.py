@@ -67,9 +67,29 @@ CAMERAS_DOWN_SECONDS = 10
 EXIT_WATCH_SECONDS = 120
 # Neplaćen artikal mora trajati ovoliko da se vrata blokiraju (brojač zna trepnuti na sekundu-dvije).
 EXIT_CONFIRM_SECONDS = 3.0
+# Poslije 'Započni' server kamera kratko primjenjuje /new_sale (zanemareni artikli se opet broje u zoni A).
+NEW_SALE_SETTLE_SECONDS = 2.0
 IDLE_COUNTDOWN_SECONDS = 30
 # Neposlani računi (npr. nije bilo interneta) se ponovo šalju na glavni server ovoliko često.
 RECEIPT_SYNC_SECONDS = 60
+
+
+def leftover_of_previous(watch: dict, guard, cart_items: int) -> bool:
+    """Da li neskenirano pripada prethodnom (plaćenom) računu: uvijek prije nove kupovine, a u novoj kupovini samo dok
+    novi kupac nije ništa skenirao ni stavio u zonu A (tada je uzet artikal koji je u zoni A bio već pri plaćanju)."""
+    started = watch.get("new_sale_at")
+    if started is None:
+        return True
+    if cart_items or watch["new_basket"] or time.monotonic() - started < NEW_SALE_SETTLE_SECONDS:
+        return False
+    left = int(getattr(guard, "zone_a_left", 0))
+    if watch["lowest_left"] is None or left < watch["lowest_left"]:
+        watch["lowest_left"] = left
+    elif left > watch["lowest_left"]:
+        # Novi kupac je stavio svoju korpu: njegova uzimanja ne smiju blokirati račun prethodnog kupca.
+        watch["new_basket"] = True
+        return False
+    return True
 
 
 class MainWindow(QMainWindow):
@@ -117,7 +137,8 @@ class MainWindow(QMainWindow):
 
         self.welcome.started.connect(self.start_shopping)
         self.scan.pay_requested.connect(self.show_payment)
-        self.scan.quit_requested.connect(self.close)
+        self.scan.quit_requested.connect(self.request_quit)
+        self.scan.show_test_quit(self.settings.demo_payments)
         self.scan.place_requested.connect(self.show_drop)
         self.drop.accepted.connect(self.item_accepted)
         self.drop.rejected.connect(self.item_rejected)
@@ -138,6 +159,8 @@ class MainWindow(QMainWindow):
         self.staff.forgive_requested.connect(self.forgive_unscanned)
         self.staff.settings_requested.connect(self.show_settings)
         self.staff.reprint_requested.connect(self.reprint_fiscal)
+        self.staff.card_paid_requested.connect(self.card_paid_by_staff)
+        self.staff.card_unpaid_requested.connect(self.card_unpaid_by_staff)
         self.settings_screen.saved.connect(self.apply_settings)
         self.settings_screen.restart_requested.connect(self.restart_app)
         self.settings_screen.quit_requested.connect(self.quit_app)
@@ -201,13 +224,17 @@ class MainWindow(QMainWindow):
         watch, guard = self.exit_watch, self.guard
         if watch is None or guard is None:
             return
+        if getattr(guard, "state", "") == "offline":
+            # Bez veze sa serverom kamera kasa ne zna šta je neskenirano (RemoteGuard tada javlja 0): ništa se ne
+            # blokira ni odblokira. Ranije je kratak prekid veze odblokirao vrata kupcu koji je uzeo neplaćen artikal.
+            return
         unpaid = getattr(guard, "unscanned", 0) > 0
         guess = getattr(guard, "unscanned_guess", "")
         if not watch["blocked"]:
             if time.monotonic() - watch["since"] > EXIT_WATCH_SECONDS or self.store.gate_used(watch["number"]):
                 self.exit_watch = None
                 return
-            if not unpaid:
+            if not leftover_of_previous(watch, guard, self.cart.item_count) or not unpaid:
                 watch["unpaid_since"] = None
                 return
             watch["unpaid_since"] = watch.get("unpaid_since") or time.monotonic()
@@ -396,10 +423,13 @@ class MainWindow(QMainWindow):
 
     def start_shopping(self) -> None:
         self.scanned_age_restricted = False
-        if self.exit_watch is not None and not self.exit_watch["blocked"]:
-            self.exit_watch = None
-        if self.exit_watch is None and self.guard is not None and hasattr(self.guard, "new_sale"):
-            # Novi kupac počinje od praznih zona; neplaćen artikal prethodnog kupca (blokiran račun) se ne briše.
+        watch = self.exit_watch
+        if watch is not None and not watch["blocked"]:
+            # Prethodni račun se prati i dalje, dok kupac ne prođe vrata ili ne istekne EXIT_WATCH_SECONDS. Ranije je
+            # dodir 'Započni' gasio praćenje, pa je kupac poslije plaćanja mogao uzeti artikal koji je ostao u zoni A.
+            watch.update(new_sale_at=time.monotonic(), lowest_left=None, new_basket=False)
+        if (watch is None or not watch["blocked"]) and self.guard is not None and hasattr(self.guard, "new_sale"):
+            # Neplaćen artikal prethodnog kupca (blokiran račun) se ne briše.
             self.guard.new_sale()
         self.sale_id = f"{self.settings.register_id}-{datetime.now():%Y%m%d-%H%M%S}"
         self.screens.setCurrentWidget(self.scan)
@@ -526,7 +556,18 @@ class MainWindow(QMainWindow):
         self.screens.setCurrentWidget(self.staff)
         can_learn = can_approve and guard.state == "mismatch"
         unscanned = getattr(guard, "unscanned", 0) + getattr(guard, "zone_a_left", 0) if guard is not None else 0
-        self.staff.begin(can_approve, unscanned, can_learn, self.store.unprinted())
+        # Dok je naplata karticom u toku ili joj ishod nije jasan, korpa se ne mijenja (iznos je već poslan terminalu).
+        self.staff.begin(can_approve, unscanned, can_learn, self.store.unprinted(),
+                         card_unresolved=self.card.must_retry and not self.card.in_progress, cart_locked=self.card.locked)
+
+    def card_paid_by_staff(self) -> None:
+        """Osoblje je na terminalu vidjelo da je kupac naplaćen: izdaje se račun (fiskalni i QR za vrata)."""
+        self.card.resolve_by_staff(paid=True)
+
+    def card_unpaid_by_staff(self) -> None:
+        """Osoblje je na terminalu vidjelo da ništa nije naplaćeno: kupac plaća ponovo ili odustaje."""
+        self.card.resolve_by_staff(paid=False)
+        self.screens.setCurrentWidget(self.card)
 
     def reprint_fiscal(self, number: str) -> None:
         receipt = next((row for row in self.store.unprinted() if row["number"] == number), None)
@@ -550,6 +591,7 @@ class MainWindow(QMainWindow):
             self.settings.customer_monitor, self.settings.camera_badge, self.settings.customer_monitor_camera)
         self.settings = settings
         save_settings(settings, self.settings_path)
+        self.scan.show_test_quit(settings.demo_payments)
         self.configure_database()
         if sync_changed:
             self.start_article_sync()
@@ -576,11 +618,16 @@ class MainWindow(QMainWindow):
             self.screens.setCurrentWidget(self.welcome)
 
     def cancel_shopping(self) -> None:
+        if self.card.in_progress:
+            # Terminal čeka karticu: poništena korpa bi poslije odobrenja dala račun bez artikala, a kupac je naplaćen.
+            print("Kupovina nije poništena: plaćanje karticom je u toku")
+            return
         if self.guard is not None:
             if self.drop.waiting:
                 self.guard.cancel()
             self.guard.forgive_unscanned()
         self.drop.cancel()
+        self.card.reset()
         self.cart.clear()
         self.screens.setCurrentWidget(self.welcome)
 

@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLay
 
 from cart import Cart
 from formatting import format_amount
-from printec import APPROVED, DECLINED, FAILED, PENDING, RETRY, UNREACHABLE, PrintecClient
+from printec import APPROVED, DECLINED, FAILED, PENDING, RETRY, UNREACHABLE, PrintecClient, log_event
 from screens.components import TopBar
 from styles import (
     BACKGROUND,
@@ -39,6 +39,9 @@ class PaymentWaitScreen(QWidget):
         self.method = method
         self.settings = None
         self.invoice_id = ""
+        self.sale_id = ""
+        self.attempt = 1
+        self.attempt_amount: int | None = None
         self.in_progress = False
         self.must_retry = False
         self.result_ready.connect(self._on_result)
@@ -73,9 +76,14 @@ class PaymentWaitScreen(QWidget):
         if self.method != "card":
             self.simulate_button.setVisible(self.demo)
             return
-        if invoice_id != self.invoice_id:
+        if invoice_id != self.sale_id:
+            self.sale_id, self.attempt, self.attempt_amount = invoice_id, 1, None
             self.must_retry = False
-        self.invoice_id = invoice_id
+        elif not self.must_retry and self.attempt_amount not in (None, self.cart.total_minor):
+            # Ista kupovina, drugi iznos (kartica odbijena, kupac dodao artikal): novi invoice_id, da terminal novu
+            # naplatu ne veže za prethodni pokušaj. Ponovljen isti iznos zadržava invoice_id (nema duple naplate).
+            self.attempt += 1
+        self.invoice_id = invoice_id if self.attempt == 1 else f"{invoice_id}-{self.attempt}"
         if self.live:
             self._start_payment()
         else:
@@ -98,6 +106,7 @@ class PaymentWaitScreen(QWidget):
         self._show_state("Čekam karticu…", "Pratite poruke na terminalu. Za odustajanje pritisnite Cancel na terminalu.", cancel=False, retry=False)
         client = PrintecClient(self.settings.terminal_url, self.settings.terminal_api_key)
         invoice_id, amount = self.invoice_id, self.cart.total_minor
+        self.attempt_amount = amount
         print_slip, copies = self.settings.terminal_print_slip, self.settings.terminal_slip_copies
 
         def job() -> None:
@@ -121,6 +130,24 @@ class PaymentWaitScreen(QWidget):
             self._show_state("Terminal nije dostupan", "Ništa nije naplaćeno. Pozovite osoblje.", cancel=True, retry=True, problem=True)
         else:
             self._show_state("Greška u postavkama terminala", detail, cancel=True, retry=False, problem=True)
+
+    def resolve_by_staff(self, paid: bool) -> None:
+        """Ishod kartice nije bio jasan; osoblje je provjerilo terminal: naplaćeno (izdaje se račun) ili nije (ponovo)."""
+        if self.in_progress or not self.must_retry:
+            return
+        self.must_retry = False
+        log_event(f"OSOBLJE invoice={self.invoice_id} iznos={self.cart.total_minor} "
+                  + ("terminal je naplatio, izdaje se račun" if paid else "terminal nije naplatio"))
+        if paid:
+            self.paid.emit({"invoice_id": self.invoice_id, "approval_code": "OSOBLJE"})
+        else:
+            self._show_state("Ništa nije naplaćeno", "Osoblje je provjerilo terminal. Pokušajte ponovo ili odustanite.",
+                             cancel=True, retry=True, problem=True)
+
+    def reset(self) -> None:
+        """Kupovina je poništena: sljedeći kupac ne smije naslijediti nejasno plaćanje prethodnog."""
+        if not self.in_progress:
+            self.must_retry = False
 
     def _simulate_paid(self) -> None:
         if self.demo:

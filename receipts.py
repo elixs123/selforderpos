@@ -1,10 +1,20 @@
 import os
 import sqlite3
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from cart import Cart
+
+GATE_RECEIPT_MINUTES = 30.0
+
+
+def gate_receipt_minutes() -> float:
+    """Koliko minuta poslije plaćanja QR s računa otvara vrata (GATE_RECEIPT_MINUTES u .env, zadano 30; 0 = bez roka)."""
+    try:
+        return max(0.0, float(os.environ.get("GATE_RECEIPT_MINUTES") or GATE_RECEIPT_MINUTES))
+    except ValueError:
+        return GATE_RECEIPT_MINUTES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS receipts (
@@ -120,14 +130,15 @@ class ReceiptStore:
             )
 
     def claim_for_gate(self, fiscal_number: str, now: datetime | None = None) -> tuple[bool, str]:
-        """Račun (BF) otvara vrata samo jednom; svaki sljedeći sken istog QR koda se odbija."""
+        """Račun (BF) otvara vrata samo jednom i samo gate_receipt_minutes poslije plaćanja (stari neiskorišten
+        račun ne smije otvoriti vrata za neplaćenu robu); svaki sljedeći sken istog QR koda se odbija."""
         wanted = fiscal_number.strip().lstrip("0")
         if not wanted:
             return False, "nema broja računa"
         now = now or datetime.now()
         with closing(self._connect()) as connection, connection:
             row = connection.execute(
-                "SELECT id, gate_used_at, gate_blocked FROM receipts WHERE ltrim(fiscal_number, '0') = ? ORDER BY id DESC LIMIT 1",
+                "SELECT id, created_at, gate_used_at, gate_blocked FROM receipts WHERE ltrim(fiscal_number, '0') = ? ORDER BY id DESC LIMIT 1",
                 (wanted,),
             ).fetchone()
             if row is None:
@@ -136,6 +147,9 @@ class ReceiptStore:
                 return False, f"niste sve platili ({row['gate_blocked']})"
             if row["gate_used_at"]:
                 return False, f"račun je već iskorišten ({row['gate_used_at']})"
+            minutes = gate_receipt_minutes()
+            if minutes and now - datetime.fromisoformat(row["created_at"]) > timedelta(minutes=minutes):
+                return False, f"račun je istekao (plaćen {row['created_at'].replace('T', ' ')[:16]})"
             connection.execute(
                 "UPDATE receipts SET gate_used_at = ? WHERE id = ?", (now.isoformat(timespec="seconds"), row["id"])
             )

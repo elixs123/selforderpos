@@ -46,12 +46,15 @@ class StaffScreen(QWidget):
     reprint_requested = Signal(str)
     reprint_done = Signal(str, object)
     cleared = Signal()
+    card_paid_requested = Signal()
+    card_unpaid_requested = Signal()
 
     def __init__(self, cart: Cart) -> None:
         super().__init__()
         self.cart = cart
         self.entered = ""
         self.unprinted: list[dict] = []
+        self.cart_locked = False
         self.reprint_done.connect(self._on_reprint_done)
         self.setObjectName("root")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -69,10 +72,16 @@ class StaffScreen(QWidget):
         layout.addWidget(self.pages, stretch=1)
 
     def begin(self, can_approve: bool = False, unscanned: int = 0, can_learn: bool = False,
-              unprinted: list[dict] | None = None) -> None:
+              unprinted: list[dict] | None = None, card_unresolved: bool = False, cart_locked: bool = False) -> None:
         self.unprinted = list(unprinted or [])
         self.reprint_message.setText("")
         self._refresh_unprinted()
+        # Kartica s nejasnim ishodom: osoblje na terminalu provjeri je li kupac naplaćen. Dok se to ne riješi, korpa
+        # se ne mijenja ni poništava (iznos je već poslan terminalu).
+        self.cart_locked = cart_locked
+        self.card_paid_button.setVisible(card_unresolved)
+        self.card_unpaid_button.setVisible(card_unresolved)
+        self.clear_button.setVisible(not cart_locked)
         self.approve_button.setVisible(can_approve)
         self.learn_button.setVisible(can_learn)
         self.forgive_button.setVisible(unscanned > 0)
@@ -221,6 +230,24 @@ class StaffScreen(QWidget):
 
         extra = QVBoxLayout()
         extra.setSpacing(px(14))
+        self.card_paid_button = QPushButton("Terminal je naplatio\nIzdaj račun kupcu")
+        self.card_paid_button.setFixedHeight(px(120))
+        self.card_paid_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.card_paid_button.setStyleSheet(
+            f"QPushButton {{ background: {GREEN}; color: white; border: none; border-radius: {px(48)}px;"
+            f" font-size: {px(28)}px; font-weight: 800; }}"
+            f"QPushButton:pressed {{ background: #2C5C14; }}"
+        )
+        self.card_paid_button.clicked.connect(self._on_card_paid)
+        self.card_paid_button.setVisible(False)
+        extra.addWidget(self.card_paid_button)
+        self.card_unpaid_button = QPushButton("Terminal nije naplatio\nKupac plaća ponovo")
+        self.card_unpaid_button.setFixedHeight(px(120))
+        self.card_unpaid_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.card_unpaid_button.setStyleSheet(self._outline_style(RED, DARK_RED, LIGHT_RED))
+        self.card_unpaid_button.clicked.connect(self._on_card_unpaid)
+        self.card_unpaid_button.setVisible(False)
+        extra.addWidget(self.card_unpaid_button)
         self.approve_button = QPushButton("Odobri skenirani artikal")
         self.approve_button.setFixedHeight(px(96))
         self.approve_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -255,12 +282,12 @@ class StaffScreen(QWidget):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(px(18))
-        clear = QPushButton("Poništi korpu")
-        clear.setFixedHeight(px(108))
-        clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear.setStyleSheet(self._outline_style(RED, DARK_RED, LIGHT_RED))
-        clear.clicked.connect(self._on_clear)
-        buttons.addWidget(clear, stretch=1)
+        self.clear_button = QPushButton("Poništi korpu")
+        self.clear_button.setFixedHeight(px(108))
+        self.clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_button.setStyleSheet(self._outline_style(RED, DARK_RED, LIGHT_RED))
+        self.clear_button.clicked.connect(self._on_clear)
+        buttons.addWidget(self.clear_button, stretch=1)
 
         done = QPushButton("Zatvori")
         done.setFixedHeight(px(108))
@@ -356,16 +383,19 @@ class StaffScreen(QWidget):
         layout.addWidget(name, stretch=1)
 
         code = item["code"]
-        layout.addWidget(self._round_button(ICON_MINUS, TEXT, lambda _checked=False: self._change(code, -1)))
+        editable = not self.cart_locked
+        if editable:
+            layout.addWidget(self._round_button(ICON_MINUS, TEXT, lambda _checked=False: self._change(code, -1)))
         weighed = isinstance(item["quantity"], float)
         quantity = QLabel(format_quantity(item["quantity"]) if weighed else str(item["quantity"]))
         quantity.setMinimumWidth(px(44))
         quantity.setAlignment(Qt.AlignmentFlag.AlignCenter)
         quantity.setStyleSheet(f"font-size: {px(30)}px; font-weight: 800;")
         layout.addWidget(quantity)
-        if not weighed:
+        if editable and not weighed:
             layout.addWidget(self._round_button(ICON_PLUS, TEXT, lambda _checked=False: self._change(code, 1)))
-        layout.addWidget(self._round_button(ICON_TRASH, DARK_RED, lambda _checked=False: self._remove(code)))
+        if editable:
+            layout.addWidget(self._round_button(ICON_TRASH, DARK_RED, lambda _checked=False: self._remove(code)))
         return row
 
     def _round_button(self, shape: str, color: str, handler) -> QPushButton:
@@ -407,6 +437,16 @@ class StaffScreen(QWidget):
         self.approve_button.setVisible(False)
         self.learn_requested.emit()
         self.closed.emit()
+
+    def _on_card_paid(self) -> None:
+        self.card_paid_button.setVisible(False)
+        self.card_unpaid_button.setVisible(False)
+        self.card_paid_requested.emit()
+
+    def _on_card_unpaid(self) -> None:
+        self.card_paid_button.setVisible(False)
+        self.card_unpaid_button.setVisible(False)
+        self.card_unpaid_requested.emit()
 
     def _on_forgive(self) -> None:
         self.forgive_button.setVisible(False)

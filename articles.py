@@ -76,6 +76,14 @@ class ArticleStore:
             return None
         return Product(row["code"], row["barcode"], row["name"], row["price"], category=row["category"])
 
+    def by_code(self, code: str):
+        """Artikal samo po šifri (bez barkoda, neki barkodovi imaju isto 7 cifara); server kamera gleda cijenu novog artikla."""
+        from catalog import Product
+
+        with closing(self._connect()) as connection:
+            row = connection.execute("SELECT code, name, price, category FROM articles WHERE code = ?", (code,)).fetchone()
+        return None if row is None else Product(row["code"], row["code"], row["name"], row["price"], category=row["category"])
+
     def names(self) -> list[tuple[str, str]]:
         """(šifra, naziv) svih artikala; kamere njima provjeravaju šta piše na etiketi."""
         with closing(self._connect()) as connection:
