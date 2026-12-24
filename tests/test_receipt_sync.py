@@ -94,6 +94,22 @@ def paid(store, *products, fiscal_number="23445", method="card"):
     return number
 
 
+def test_card_payment_is_logged_in_ecr_log(store, monkeypatch):
+    monkeypatch.setenv("CASHREG_DOC_TYPE", "8250")
+    server = FakeServer()
+    cart = Cart()
+    cart.add(MILK)
+    number = store.save(cart, "card", {"invoice_id": "K1-1", "bank_id": "51"})
+    store.mark_fiscal(number, True, "<RacunOdgovor/>", "23445")
+    qr = paid(store, JUICE, method="qr")
+    ReceiptSync(store, server.connect).send_pending()
+    [log] = server.rows("_tHE_ECRLog")
+    key, amount, bank, created, day, doc_type = log
+    assert (key, amount, bank, doc_type) == (pantheon_key(number), approx(2.35), "51", "8250")
+    assert day == created.date()
+    assert pantheon_key(qr) in [row[0] for row in server.rows("tHE_Move")]
+
+
 def test_pantheon_key_has_seven_digit_counter():
     assert pantheon_key("26-3257-000001") == "2632570000001"
     assert pantheon_key("27-3000-012345") == "2730000012345"

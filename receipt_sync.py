@@ -1,3 +1,4 @@
+import os
 import threading
 from contextlib import closing
 from dataclasses import dataclass
@@ -37,6 +38,17 @@ INSERT_MOVE_CASH = """
 INSERT INTO tHE_MoveCash (acKey, anNo, acPayMethod, anAmount, acCurrency, anAmountCurr, acIsRefund, adTimeIns)
 VALUES (?, 1, ?, ?, 'KM', ?, 'F', ?)
 """
+
+# Naplata karticom (Printec) ide i u _tHE_ECRLog, kao sa obične kase.
+INSERT_ECR_LOG = """
+INSERT INTO _tHE_ECRLog (acKey, anType, acAmount, anBankId, adCreated, adDate, acDocTypeCashReg, anProvider, anInstalments)
+VALUES (?, 'purchase', ?, ?, ?, ?, ?, 'PRINTEC', 1)
+"""
+
+
+def cashreg_doc_type() -> str | None:
+    """Vrsta dokumenta blagajne za _tHE_ECRLog.acDocTypeCashReg (CASHREG_DOC_TYPE u .env, npr. 8250)."""
+    return os.environ.get("CASHREG_DOC_TYPE", "").strip() or None
 
 
 def pantheon_key(number: str) -> str:
@@ -152,5 +164,7 @@ class ReceiptSync:
         )
         cursor.executemany(INSERT_MOVE_ITEM, lines)
         cursor.execute(INSERT_MOVE_CASH, key, pay_method, total, total, created)
+        if receipt["payment_method"] == "card":
+            cursor.execute(INSERT_ECR_LOG, key, total, receipt.get("bank_id"), created, created.date(), cashreg_doc_type())
         connection.commit()
         return f"Poslano na server ({key})."
