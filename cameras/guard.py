@@ -154,24 +154,6 @@ def size_check_blocks() -> bool:
     """Prevelik artikal se odbija tek kad je CAM_SIZE_CHECK uključen; inače se veličina samo mjeri i zapisuje u log."""
     return os.environ.get("CAM_SIZE_CHECK", "ne").lower() not in ("", "off", "0", "ne")
 
-
-# Artikal bez naučenih slika se prihvata i uči iz onoga što je odloženo: skeniran jeftin, a odložen skup artikal bi
-# se tako "naučio" kao jeftini. Skuplji (i 18+) novi artikal zato prvi put potvrđuje osoblje (Nauči artikal).
-NEW_PRODUCT_PROBLEM = "novi artikal, prvi put ga potvrđuje osoblje"
-NEW_PRODUCT_MESSAGE = "Kasa ovaj artikal još ne poznaje. Pozovite osoblje da ga potvrdi."
-NEW_PRODUCT_STAFF_KM = 10.0
-
-
-def new_product_staff_limit() -> float | None:
-    """CAM_NEW_PRODUCT_STAFF_KM: novi artikal od ove cijene (KM) prvi put potvrđuje osoblje; 0 = svaki, ne = nikad."""
-    value = os.environ.get("CAM_NEW_PRODUCT_STAFF_KM", str(NEW_PRODUCT_STAFF_KM)).strip().lower()
-    if value in ("", "off", "ne", "no"):
-        return None
-    try:
-        return max(0.0, float(value.replace(",", ".")))
-    except ValueError:
-        return NEW_PRODUCT_STAFF_KM
-
 @dataclass(frozen=True)
 class Outcome:
     number: int
@@ -1509,21 +1491,6 @@ class CheckoutGuard:
             self._catalog_index = labels.CatalogIndex(names)
         return self._catalog_index.other_product(read, self.product_name)
 
-    def _new_product_needs_staff(self, product_code: str | None) -> bool:
-        """Novi artikal (bez slika) od CAM_NEW_PRODUCT_STAFF_KM i 18+ prvi put potvrđuje osoblje; kutija sa više
-        deklaracija se nikad ne uči, pa ne treba."""
-        limit = new_product_staff_limit()
-        lookup = getattr(self.catalog, "by_code", None)
-        if limit is None or not product_code or self._mixed_box or lookup is None:
-            return False
-        try:
-            product = lookup(product_code)
-        except Exception as error:
-            print(f"Katalog artikala: {error}")
-            product = None
-        # Artikal kojeg nema u kopiji kataloga (cijena nepoznata) ide osoblju: sigurnije nego naučiti nepoznato.
-        return product is None or product.age_restricted or product.price >= limit
-
     def _count_product(self, kind: str) -> None:
         if not self.product_code:
             return
@@ -2165,10 +2132,6 @@ class CheckoutGuard:
             if size_check_blocks():
                 verdict, problems = "mismatch", problems + [SIZE_PROBLEM]
                 self.last_problems = problems
-        if verdict == "learned" and self._new_product_needs_staff(product_code):
-            self.log("poredjenje", f"novi artikal {self.product_name or product_code}: prvi put ga potvrđuje osoblje (Nauči artikal)")
-            verdict, problems = "mismatch", problems + [NEW_PRODUCT_PROBLEM]
-            self.last_problems = problems
         scores = self._label_crop_scores([item for _, item, _ in items], list(self.crop_scores) + [None] * len(items), hits)
         # Novi artikal (još bez slika) poredi se samo sa uzetim iz zone A, druga kamera i ugao: niži prag, inače se nikad ne nauči.
         first = score_product is None
@@ -2215,8 +2178,6 @@ class CheckoutGuard:
                 self._count_product("mismatch")
                 if MULTIPLE_PROBLEM in problems:
                     self._set("mismatch", MULTIPLE_MESSAGE)
-                elif problems == [NEW_PRODUCT_PROBLEM]:
-                    self._set("mismatch", NEW_PRODUCT_MESSAGE)
                 else:
                     self._set("mismatch", "Artikal ne odgovara: " + ", ".join(problems) + ". Uklonite ga i odložite skenirani artikal.")
                 return

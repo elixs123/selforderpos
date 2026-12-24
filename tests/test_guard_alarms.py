@@ -175,23 +175,6 @@ def test_new_sale_starts_clean_when_nothing_was_taken(monkeypatch, tmp_path):
     assert guard.unscanned == 0 and guard.state == "ready"
 
 
-def test_expensive_or_age_restricted_new_product_needs_staff(monkeypatch, tmp_path):
-    from catalog import Product
-
-    guard, _ = make_guard(monkeypatch, tmp_path)
-    products = {"K1": Product("K1", "K1", "Kafa 500 g", 12.5), "J1": Product("J1", "J1", "Jogurt", 1.2),
-                "V1": Product("V1", "V1", "Pivo", 2.0, category="PEN.25.34.")}
-    guard.catalog = SimpleNamespace(by_code=products.get)
-    monkeypatch.delenv("CAM_NEW_PRODUCT_STAFF_KM", raising=False)
-    assert guard._new_product_needs_staff("K1") and guard._new_product_needs_staff("V1")
-    assert guard._new_product_needs_staff("X9")
-    assert not guard._new_product_needs_staff("J1")
-    monkeypatch.setenv("CAM_NEW_PRODUCT_STAFF_KM", "0")
-    assert guard._new_product_needs_staff("J1")
-    monkeypatch.setenv("CAM_NEW_PRODUCT_STAFF_KM", "ne")
-    assert not guard._new_product_needs_staff("K1")
-
-
 def test_new_sale_restarts_held_item_timer(monkeypatch, tmp_path):
     """Kupac drži artikal dok kasa miruje: poruka 'artikal u ruci' ne smije iskočiti odmah poslije 'Započni'."""
     guard, _ = make_guard(monkeypatch, tmp_path)
